@@ -863,37 +863,63 @@ with tab_dash:
                 st.markdown(chips, unsafe_allow_html=True)
 
 # ------------------------- ورود / خروج
+def queue_move():
+    """مقادیر فرم را قبل از بازسازی صفحه کنار می‌گذارد تا همان اجرا پردازش شوند."""
+    ss = st.session_state
+    n = ss.get("move_n", 0)
+    ss["move_pending"] = dict(
+        choice=ss["move_choice"], kind=ss["move_kind"],
+        qty=ss[f"move_qty_{n}"], note=ss[f"move_note_{n}"],
+    )
+
+
 with tab_move:
     df = products_df()
     if df.empty:
         st.info("ابتدا از تب «محصولات» یک عطر اضافه کنید.")
     else:
-        with st.form("move_form", clear_on_submit=True):
-            choice = st.selectbox(
+        # عطر انتخاب‌شده و نوع عملیات بعد از ثبت حفظ می‌شوند و فقط مقدار و توضیح خالی می‌شوند.
+        # clear_on_submit عمداً استفاده نشده چون انتخاب عطر را هم به اولین عطر لیست برمی‌گرداند.
+        # دکمه ثبت، مقادیر را در یک callback کنار می‌گذارد؛ عملیات قبل از ساخته‌شدن ویجت‌ها اجرا
+        # می‌شود تا در صورت موفقیت، مقدار/توضیح همان لحظه خالی نمایش داده شوند، و در صورت خطا
+        # (مثلاً موجودی ناکافی) ورودی‌های کاربر دست‌نخورده بمانند.
+        msgs = []
+        pend = st.session_state.pop("move_pending", None)
+        if pend:
+            kind = "IN" if pend["kind"] == "ورود به انبار" else "OUT"
+            try:
+                mid, name, old, new, min_stock = apply_movement(
+                    int(pend["choice"]), kind, float(pend["qty"]), pend["note"]
+                )
+                st.session_state["move_n"] = st.session_state.get("move_n", 0) + 1
+                msgs.append((st.success, f"✅ در دیتابیس ذخیره شد — {name}: {fmt(old)} ← {fmt(new)} KG"))
+                sent, msg = send_telegram(
+                    report_text(kind, name, pend["qty"], old, new, pend["note"]), [mid]
+                )
+                msgs.append((st.success if sent else st.warning,
+                             msg if sent else msg + " (از تب «داده‌ها» می‌توانی دوباره بفرستی.)"))
+                if new <= min_stock:
+                    msgs.append((st.warning, "⚠️ موجودی به حد هشدار رسیده است."))
+            except ValueError as e:
+                msgs.append((st.error, str(e)))
+        mn = st.session_state.get("move_n", 0)
+        with st.form("move_form"):
+            st.selectbox(
                 "عطر",
                 df["id"],
                 format_func=lambda i: f"{df.loc[df.id == i, 'name'].iloc[0]} "
                 f"(موجودی: {fmt(df.loc[df.id == i, 'stock'].iloc[0])} KG)",
+                key="move_choice",
             )
-            kind_label = st.radio("نوع عملیات", ["ورود به انبار", "خروج از انبار"], horizontal=True)
-            qty = st.number_input("مقدار (کیلوگرم - KG)", min_value=0.001, value=1.0, step=0.001, format="%.3f")
-            note = st.text_input("توضیح (اختیاری)")
-            ok = st.form_submit_button("ثبت عملیات")
-        if ok:
-            kind = "IN" if kind_label == "ورود به انبار" else "OUT"
-            try:
-                mid, name, old, new, min_stock = apply_movement(int(choice), kind, float(qty), note)
-                st.success(f"✅ در دیتابیس ذخیره شد — {name}: {fmt(old)} ← {fmt(new)} KG")
-                sent, msg = send_telegram(
-                    report_text(kind, name, qty, old, new, note), [mid]
-                )
-                (st.success if sent else st.warning)(
-                    msg if sent else msg + " (از تب «داده‌ها» می‌توانی دوباره بفرستی.)"
-                )
-                if new <= min_stock:
-                    st.warning("⚠️ موجودی به حد هشدار رسیده است.")
-            except ValueError as e:
-                st.error(str(e))
+            st.radio("نوع عملیات", ["ورود به انبار", "خروج از انبار"], horizontal=True, key="move_kind")
+            st.number_input(
+                "مقدار (کیلوگرم - KG)", min_value=0.001, value=1.0, step=0.001, format="%.3f",
+                key=f"move_qty_{mn}",
+            )
+            st.text_input("توضیح (اختیاری)", key=f"move_note_{mn}")
+            st.form_submit_button("ثبت عملیات", on_click=queue_move)
+        for _fn, _txt in msgs:
+            _fn(_txt)
 
         title("آخرین عملیات ثبت‌شده")
         _m = prep_moves(movements_df(), include_initial=True)
