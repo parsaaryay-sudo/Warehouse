@@ -2,6 +2,7 @@ import hmac
 import io
 import itertools
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -12,7 +13,7 @@ import plotly.express as px
 import requests
 import streamlit as st
 from sqlalchemy import create_engine, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 TZ = ZoneInfo("Asia/Tehran")
 
@@ -24,7 +25,13 @@ def secret(key, default=""):
         return os.getenv(key, default)
 
 
-DATABASE_URL = secret("DATABASE_URL")
+def clean_db_url(raw):
+    """آدرس را از فاصله، کوتیشن اضافه یا پیشوند «psql '...'» (هنگام Copy snippet) پاک می‌کند."""
+    m = re.search(r"postgres(?:ql)?://[^\s'\"]+", str(raw))
+    return m.group(0) if m else str(raw).strip()
+
+
+DATABASE_URL = clean_db_url(secret("DATABASE_URL"))
 BOT_TOKEN = secret("TELEGRAM_BOT_TOKEN")
 CHAT_ID = secret("TELEGRAM_CHAT_ID")
 APP_USERNAME = str(secret("APP_USERNAME"))
@@ -39,16 +46,27 @@ if not DATABASE_URL:
 
 # ---------------------------------------------------------------- دیتابیس
 @st.cache_resource
-def get_engine():
-    url = DATABASE_URL
-    for prefix in ("postgres://", "postgresql://"):
-        if url.startswith(prefix):
-            url = "postgresql+psycopg2://" + url[len(prefix):]
-            break
-    return create_engine(url, pool_pre_ping=True, pool_size=5, pool_recycle=300)
+def get_engine(url):
+    """url آرگومان است تا با تغییر Secrets، اتصال قدیمیِ کش‌شده استفاده نشود.
+    هر اتصال جدید تا ۴ بار تلاش می‌کند (Neon بعد از بیکاری خاموش می‌شود و بیدار شدنش چند ثانیه طول می‌کشد)."""
+    import psycopg2
+
+    def creator():
+        last = None
+        for i in range(4):
+            try:
+                return psycopg2.connect(url, connect_timeout=15)
+            except psycopg2.OperationalError as e:
+                last = e
+                time.sleep(2 + i)
+        raise last
+
+    return create_engine(
+        "postgresql+psycopg2://", creator=creator, pool_pre_ping=True, pool_size=5, pool_recycle=300
+    )
 
 
-ENGINE = get_engine()
+ENGINE = get_engine(DATABASE_URL)
 
 DDL = [
     """CREATE TABLE IF NOT EXISTS products(
@@ -115,7 +133,12 @@ def init_db():
     return True
 
 
-init_db()
+try:
+    init_db()
+except OperationalError as _e:
+    st.error("اتصال به دیتابیس برقرار نشد. آدرس DATABASE_URL و رمز دیتابیس را در Secrets بررسی کنید.")
+    st.code(" ".join(str(_e.orig).split())[:400] if _e.orig else "خطای نامشخص")
+    st.stop()
 
 
 def to_local(df, col="created_at"):
