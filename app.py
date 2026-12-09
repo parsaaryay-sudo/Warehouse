@@ -1,6 +1,8 @@
+import hmac
 import io
 import itertools
 import os
+import time
 from datetime import datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -25,6 +27,8 @@ def secret(key, default=""):
 DATABASE_URL = secret("DATABASE_URL")
 BOT_TOKEN = secret("TELEGRAM_BOT_TOKEN")
 CHAT_ID = secret("TELEGRAM_CHAT_ID")
+APP_USERNAME = str(secret("APP_USERNAME"))
+APP_PASSWORD = str(secret("APP_PASSWORD"))
 
 st.set_page_config(page_title="انبار عطر", page_icon="🧴", layout="wide")
 
@@ -215,32 +219,103 @@ def parse_stock_excel(file):
     return out.reset_index(drop=True), warns
 
 
+def import_preview(df):
+    """پیش‌نمایش ورود اکسل: هر ردیف جدید است، تغییر می‌کند، یا بدون تغییر می‌ماند."""
+    with ENGINE.connect() as c:
+        rows = c.execute(
+            text("SELECT name, stock FROM products WHERE name = ANY(:n)"),
+            dict(n=list(df["name"])),
+        ).all()
+    cur = {r.name: Decimal(r.stock) for r in rows}
+    out = df.copy()
+    cur_col, status = [], []
+    for r in df.itertuples(index=False):
+        new = Decimal(str(round(float(r.stock), 3)))
+        if r.name not in cur:
+            cur_col.append(None)
+            status.append("جدید")
+        else:
+            cur_col.append(float(cur[r.name]))
+            status.append("بدون تغییر" if cur[r.name] == new else "موجودی تغییر می‌کند")
+    out["موجودی فعلی"] = cur_col
+    out["وضعیت"] = status
+    return out
+
+
 def import_products(df, min_stock):
-    """همه‌چیز در یک تراکنش؛ محصول تکراری رد می‌شود. تاریخچه را «ارسال‌شده» علامت می‌زند
-    تا دکمه ارسال مجدد صدها پیام نفرستد."""
-    added = skipped = 0
+    """همه‌چیز در یک تراکنش. محصول جدید اضافه می‌شود؛ محصول تکراری اگر موجودی‌اش با فایل
+    فرق داشته باشد به مقدار فایل تغییر می‌کند (و اختلاف در تاریخچه ثبت می‌شود). تاریخچه را
+    «ارسال‌شده» علامت می‌زند تا دکمه ارسال مجدد صدها پیام نفرستد."""
+    added = updated = unchanged = 0
     with ENGINE.begin() as c:
         for r in df.itertuples(index=False):
-            pid = c.execute(
-                text(
-                    """INSERT INTO products(name,brand,stock,min_stock)
-                       VALUES(:n,:b,:s,:m) ON CONFLICT (name) DO NOTHING RETURNING id"""
-                ),
-                dict(n=r.name, b=r.brand, s=r.stock, m=min_stock),
-            ).scalar()
-            if pid is None:
-                skipped += 1
-                continue
-            added += 1
-            if r.stock > 0:
-                c.execute(
+            new = Decimal(str(round(float(r.stock), 3)))
+            ex = c.execute(
+                text("SELECT id, stock FROM products WHERE name=:n FOR UPDATE"), dict(n=r.name)
+            ).first()
+            if ex is None:
+                pid = c.execute(
                     text(
-                        """INSERT INTO movements(product_id,kind,qty,stock_after,note,telegram_sent)
-                           VALUES(:pid,'IN',:q,:q,'موجودی اولیه (ورود از اکسل)',TRUE)"""
+                        """INSERT INTO products(name,brand,stock,min_stock)
+                           VALUES(:n,:b,:s,:m) RETURNING id"""
                     ),
-                    dict(pid=pid, q=r.stock),
-                )
-    return added, skipped
+                    dict(n=r.name, b=r.brand, s=new, m=min_stock),
+                ).scalar()
+                added += 1
+                if new > 0:
+                    c.execute(
+                        text(
+                            """INSERT INTO movements(product_id,kind,qty,stock_after,note,telegram_sent)
+                               VALUES(:pid,'IN',:q,:q,'موجودی اولیه (ورود از اکسل)',TRUE)"""
+                        ),
+                        dict(pid=pid, q=new),
+                    )
+                continue
+            old = Decimal(ex.stock)
+            if old == new:
+                unchanged += 1
+                continue
+            c.execute(text("UPDATE products SET stock=:s WHERE id=:id"), dict(s=new, id=ex.id))
+            c.execute(
+                text(
+                    """INSERT INTO movements(product_id,kind,qty,stock_after,note,telegram_sent)
+                       VALUES(:pid,:k,:q,:s,'اصلاح موجودی (ورود از اکسل)',TRUE)"""
+                ),
+                dict(pid=ex.id, k="IN" if new > old else "OUT", q=abs(new - old), s=new),
+            )
+            updated += 1
+    return added, updated, unchanged
+
+
+def edit_product(product_id, name, brand, new_stock, note=""):
+    """ویرایش نام/برند و تنظیم مستقیم موجودی (جدا از ورود و خروج). تغییر موجودی به‌صورت
+    یک حرکت «اصلاح موجودی» در تاریخچه ثبت می‌شود تا زنجیره موجودی سالم بماند.
+    خروجی: (موجودی قبلی، موجودی جدید) یا IntegrityError اگر نام تکراری باشد."""
+    new = Decimal(str(round(float(new_stock), 3)))
+    with ENGINE.begin() as c:
+        row = c.execute(
+            text("SELECT stock FROM products WHERE id=:id FOR UPDATE"), dict(id=product_id)
+        ).one()
+        old = Decimal(row.stock)
+        c.execute(
+            text("UPDATE products SET name=:n, brand=:b, stock=:s WHERE id=:id"),
+            dict(n=name, b=brand, s=new, id=product_id),
+        )
+        if new != old:
+            c.execute(
+                text(
+                    """INSERT INTO movements(product_id,kind,qty,stock_after,note)
+                       VALUES(:pid,:k,:q,:s,:n)"""
+                ),
+                dict(
+                    pid=product_id,
+                    k="IN" if new > old else "OUT",
+                    q=abs(new - old),
+                    s=new,
+                    n="اصلاح موجودی (ویرایش محصول)" + (f" - {note}" if note else ""),
+                ),
+            )
+    return old, new
 
 
 def apply_movement(product_id, kind, qty, note):
@@ -424,6 +499,56 @@ input { color: var(--txt) !important; }
 )
 
 
+# ---------------------------------------------------------------- ورود با نام کاربری و رمز
+MAX_FAILS, LOCK_SECONDS = 5, 60
+
+
+def check_login(user, pwd):
+    ok_u = hmac.compare_digest(user.strip().encode(), APP_USERNAME.encode())
+    ok_p = hmac.compare_digest(pwd.encode(), APP_PASSWORD.encode())
+    return ok_u and ok_p
+
+
+def login_gate():
+    """تا ورود موفق، هیچ‌چیز از برنامه و دیتابیس نمایش داده نمی‌شود."""
+    if not APP_USERNAME or not APP_PASSWORD:
+        st.error("APP_USERNAME و APP_PASSWORD تنظیم نشده‌اند. آن‌ها را در secrets.toml اضافه کنید.")
+        st.stop()
+    if st.session_state.get("auth"):
+        return
+    st.markdown(
+        """<div class="hero"><div><h1>ورود به مدیریت انبار</h1>
+        <p>برای ادامه نام کاربری و رمز عبور را وارد کنید</p></div></div>""",
+        unsafe_allow_html=True,
+    )
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid:
+        locked = st.session_state.get("locked_until", 0) - time.time()
+        with st.form("login_form"):
+            u = st.text_input("نام کاربری")
+            p = st.text_input("رمز عبور", type="password")
+            go = st.form_submit_button("ورود")
+        if go:
+            if locked > 0:
+                st.error(f"تلاش‌های ناموفق زیاد بود. {int(locked) + 1} ثانیه صبر کنید.")
+            elif check_login(u, p):
+                st.session_state.update(auth=True, fails=0)
+                st.rerun()
+            else:
+                fails = st.session_state.get("fails", 0) + 1
+                st.session_state["fails"] = fails
+                time.sleep(1)
+                if fails >= MAX_FAILS:
+                    st.session_state.update(fails=0, locked_until=time.time() + LOCK_SECONDS)
+                    st.error(f"تلاش‌های ناموفق زیاد بود. {LOCK_SECONDS} ثانیه صبر کنید.")
+                else:
+                    st.error("نام کاربری یا رمز عبور اشتباه است.")
+    st.stop()
+
+
+login_gate()
+
+
 # ---------------------------------------------------------------- توابع نمودار (فقط داده ← شکل)
 def now_local():
     return datetime.now(TZ).replace(tzinfo=None)
@@ -476,7 +601,8 @@ def prep_moves(mdf, include_initial=False):
     m["brand"] = m["brand"].replace("", "بدون برند")
     m["kind_fa"] = m["kind"].map(KIND_FA)
     m["signed"] = m["qty"].where(m["kind"] == "IN", -m["qty"])
-    m["initial"] = m["note"].str.startswith("موجودی اولیه")
+    # موجودی اولیه و اصلاح‌های دستی/اکسل فروش یا ورود واقعی نیستند
+    m["initial"] = m["note"].str.match(r"^(موجودی اولیه|اصلاح موجودی)")
     return m if include_initial else m[~m["initial"]]
 
 
@@ -647,6 +773,11 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+_lo, _ = st.columns([1, 8])
+if _lo.button("🚪 خروج از حساب"):
+    st.session_state.clear()
+    st.rerun()
+
 tab_dash, tab_move, tab_prod, tab_charts, tab_data = st.tabs(
     ["📊 داشبورد", "📦 ورود / خروج", "🧴 محصولات", "📈 تحلیل و نمودارها", "🗂️ داده‌ها و پشتیبان"]
 )
@@ -774,7 +905,8 @@ with tab_prod:
     with st.expander("📥 ورود دسته‌ای موجودی از فایل اکسل"):
         st.caption(
             "ستون اول: نام برند (بالای هر گروه) — ستون دوم: مدل — ستون سوم: موجودی. "
-            "نام محصول به‌صورت «برند مدل» ثبت می‌شود. محصولاتی که قبلاً ثبت شده‌اند رد می‌شوند."
+            "نام محصول به‌صورت «برند مدل» ثبت می‌شود. محصولات جدید اضافه می‌شوند و برای محصولاتی که "
+            "قبلاً ثبت شده‌اند، اگر موجودی فایل با موجودی فعلی فرق داشته باشد، موجودی به مقدار فایل تغییر می‌کند."
         )
         up = st.file_uploader("فایل اکسل (xlsx)", type=["xlsx"], key="stock_xlsx")
         imp_min = st.number_input(
@@ -792,12 +924,23 @@ with tab_prod:
                 )
                 for w in warns:
                     st.warning(w)
-                st.dataframe(imp_df, use_container_width=True, hide_index=True)
+                prev = import_preview(imp_df)
+                vc = prev["وضعیت"].value_counts()
+                st.write(
+                    f"🆕 جدید: {int(vc.get('جدید', 0))} — "
+                    f"✏️ تغییر موجودی: {int(vc.get('موجودی تغییر می‌کند', 0))} — "
+                    f"➖ بدون تغییر: {int(vc.get('بدون تغییر', 0))}"
+                )
+                st.dataframe(prev, use_container_width=True, hide_index=True)
                 if st.button("ورود به دیتابیس", key="do_import"):
-                    added, skipped = import_products(imp_df, float(imp_min))
-                    st.success(f"✅ {added} محصول جدید ثبت شد؛ {skipped} مورد تکراری رد شد.")
+                    added, updated, unchanged = import_products(imp_df, float(imp_min))
+                    st.success(
+                        f"✅ {added} محصول جدید ثبت شد؛ موجودی {updated} محصول تکراری "
+                        f"به‌روزرسانی شد؛ {unchanged} مورد بدون تغییر ماند."
+                    )
                     sent, msg = send_telegram(
-                        f"📦 ورود اولیه از اکسل\n{added} محصول جدید ثبت شد ({skipped} تکراری)\n"
+                        f"📦 ورود از اکسل\n{added} محصول جدید، {updated} محصول به‌روزرسانی‌شده، "
+                        f"{unchanged} بدون تغییر\n"
                         f"مجموع موجودی فایل: {fmt(imp_df['stock'].sum())} کیلوگرم (KG)\n"
                         f"زمان: {datetime.now(TZ):%Y-%m-%d %H:%M}"
                     )
@@ -815,6 +958,64 @@ with tab_prod:
         st.dataframe(_show, use_container_width=True, hide_index=True)
     else:
         st.caption("محصولی ثبت نشده است.")
+
+    # ویرایش محصول: تغییر نام/برند و تنظیم مستقیم موجودی (جدا از ورود و خروج)
+    title("ویرایش محصول")
+    if st.session_state.get("edit_flash"):
+        st.success(st.session_state.pop("edit_flash"))
+    _ep = products_df()
+    if _ep.empty:
+        st.caption("محصولی برای ویرایش وجود ندارد.")
+    else:
+        epid = st.selectbox(
+            "محصول مورد نظر",
+            _ep["id"],
+            format_func=lambda i: f"{_ep.loc[_ep.id == i, 'name'].iloc[0]} "
+            f"(موجودی: {fmt(_ep.loc[_ep.id == i, 'stock'].iloc[0])} KG)",
+            key="edit_sel",
+        )
+        _cur = _ep[_ep.id == epid].iloc[0]
+        with st.form(f"edit_prod_{epid}"):
+            e1, e2 = st.columns(2)
+            e_name = e1.text_input("نام عطر", value=_cur["name"], key=f"e_name_{epid}")
+            e_brand = e2.text_input("برند", value=_cur["brand"], key=f"e_brand_{epid}")
+            e3, e4 = st.columns(2)
+            e_stock = e3.number_input(
+                "موجودی (KG)", min_value=0.0, value=float(_cur["stock"]), step=0.001,
+                format="%.3f", key=f"e_stock_{epid}",
+            )
+            e_note = e4.text_input("توضیح (اختیاری)", key=f"e_note_{epid}")
+            st.caption("تغییر موجودی در اینجا مقدار جدید را مستقیم جایگزین می‌کند و به‌صورت «اصلاح موجودی» در تاریخچه ثبت می‌شود.")
+            save = st.form_submit_button("ذخیره تغییرات")
+        if save:
+            n_new, b_new = e_name.strip(), e_brand.strip()
+            if not n_new:
+                st.error("نام عطر نمی‌تواند خالی باشد.")
+            else:
+                try:
+                    old, new = edit_product(int(epid), n_new, b_new, float(e_stock), e_note.strip())
+                except IntegrityError:
+                    st.error("این نام قبلاً برای محصول دیگری ثبت شده است.")
+                else:
+                    changes = []
+                    if n_new != _cur["name"]:
+                        changes.append(f"نام: {_cur['name']} ← {n_new}")
+                    if b_new != _cur["brand"]:
+                        changes.append(f"برند: {_cur['brand'] or '—'} ← {b_new or '—'}")
+                    if old != new:
+                        changes.append(f"موجودی: {fmt(old)} ← {fmt(new)} کیلوگرم (KG)")
+                    if changes:
+                        sent, msg = send_telegram(
+                            "✏️ ویرایش محصول\n" + "\n".join(changes)
+                            + f"\nزمان: {datetime.now(TZ):%Y-%m-%d %H:%M}"
+                            + (f"\nتوضیح: {e_note.strip()}" if e_note.strip() else "")
+                        )
+                        st.session_state["edit_flash"] = "✅ تغییرات ذخیره شد. " + (
+                            msg if sent else msg + " (از تب «داده‌ها» می‌توانی دوباره بفرستی.)"
+                        )
+                    else:
+                        st.session_state["edit_flash"] = "تغییری برای ذخیره وجود نداشت."
+                    st.rerun()
 
     # حذف نرم: محصول هرگز پاک نمی‌شود تا تاریخچه سالم بماند
     with st.expander("غیرفعال / فعال‌سازی محصول (حذف نمی‌شود، تاریخچه حفظ می‌شود)"):
@@ -841,7 +1042,7 @@ with tab_charts:
     else:
         f1, f2 = st.columns([3, 2])
         period = f1.radio("بازه زمانی", ["۷ روز اخیر", "۳۰ روز اخیر", "۹۰ روز اخیر", "همه"], index=1, horizontal=True)
-        with_init = f2.checkbox("شامل موجودی اولیه (ورود از اکسل)", value=False)
+        with_init = f2.checkbox("شامل موجودی اولیه و اصلاح‌ها (اکسل / ویرایش دستی)", value=False)
         days = {"۷ روز اخیر": 7, "۳۰ روز اخیر": 30, "۹۰ روز اخیر": 90, "همه": None}[period]
         M_all = prep_moves(raw_m, include_initial=True)
         M = in_period(prep_moves(raw_m, include_initial=with_init), days)
