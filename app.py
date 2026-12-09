@@ -33,7 +33,11 @@ def clean_db_url(raw):
 
 DATABASE_URL = clean_db_url(secret("DATABASE_URL"))
 BOT_TOKEN = secret("TELEGRAM_BOT_TOKEN")
-CHAT_ID = secret("TELEGRAM_CHAT_ID")
+_raw_chat = secret("TELEGRAM_CHAT_ID")
+if isinstance(_raw_chat, (list, tuple)):
+    _raw_chat = ",".join(map(str, _raw_chat))
+# یک یا چند چت‌آیدی (کاربر یا گروه)، جداشده با ویرگول/فاصله
+CHAT_IDS = [x for x in re.split(r"[,\s;،]+", str(_raw_chat)) if x]
 APP_USERNAME = str(secret("APP_USERNAME"))
 APP_PASSWORD = str(secret("APP_PASSWORD"))
 
@@ -378,9 +382,37 @@ def make_excel():
 
 
 def tg_post(method, **kwargs):
-    return requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", timeout=60, **kwargs
-    )
+    """قطع‌شدن‌های گذرا (Connection reset / timeout) تا ۳ بار دوباره تلاش می‌شوند."""
+    last = None
+    for i in range(3):
+        try:
+            return requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", timeout=60, **kwargs
+            )
+        except (requests.ConnectionError, requests.Timeout) as e:
+            last = e
+            time.sleep(1.5 * (i + 1))
+    raise last
+
+
+def split_message(t, limit=3800):
+    """تلگرام پیام بالای ۴۰۹۶ کاراکتر را رد می‌کند؛ پیام‌های بلند در مرز بلوک‌ها تکه می‌شوند."""
+    parts, cur = [], ""
+    for block in t.split("\n\n"):
+        while len(block) > limit:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(block[:limit])
+            block = block[limit:]
+        if cur and len(cur) + 2 + len(block) > limit:
+            parts.append(cur)
+            cur = block
+        else:
+            cur = f"{cur}\n\n{block}" if cur else block
+    if cur:
+        parts.append(cur)
+    return parts or [t]
 
 
 def report_text(kind, name, qty, old, new, note, when=None):
@@ -391,28 +423,37 @@ def report_text(kind, name, qty, old, new, note, when=None):
 
 
 def send_telegram(text_msg, movement_ids=()):
-    """ارسال متن + اکسل. فقط در صورت موفقیت، حرکت‌ها «ارسال‌شده» علامت می‌خورند."""
-    if not BOT_TOKEN or not CHAT_ID:
+    """ارسال متن + اکسل به همه‌ی گیرنده‌ها. اگر دست‌کم برای یک گیرنده موفق بود، حرکت‌ها
+    «ارسال‌شده» علامت می‌خورند (تا ارسال مجدد برای بقیه پیام تکراری نسازد) و گیرنده‌های ناموفق
+    در پیام نتیجه گفته می‌شوند."""
+    if not BOT_TOKEN or not CHAT_IDS:
         return False, "توکن یا چت‌آیدی تلگرام تنظیم نشده است."
-    try:
-        r1 = tg_post("sendMessage", data={"chat_id": CHAT_ID, "text": text_msg})
-        fname = f"inventory_{datetime.now(TZ):%Y%m%d_%H%M%S}.xlsx"
-        r2 = tg_post(
-            "sendDocument",
-            data={"chat_id": CHAT_ID},
-            files={"document": (fname, make_excel())},
-        )
-        if r1.ok and r2.ok:
-            if movement_ids:
-                with ENGINE.begin() as c:
-                    c.execute(
-                        text("UPDATE movements SET telegram_sent=TRUE WHERE id = ANY(:ids)"),
-                        dict(ids=list(movement_ids)),
-                    )
-            return True, "گزارش به تلگرام ارسال شد."
-        return False, f"خطای تلگرام: {r1.text[:100]} {r2.text[:100]}"
-    except requests.RequestException as e:
-        return False, f"خطا در اتصال به تلگرام: {e}"
+    fname = f"inventory_{datetime.now(TZ):%Y%m%d_%H%M%S}.xlsx"
+    excel = make_excel().getvalue()
+    ok_ids, failed = [], []
+    for cid in CHAT_IDS:
+        try:
+            resp = [tg_post("sendMessage", data={"chat_id": cid, "text": part})
+                    for part in split_message(text_msg)]
+            resp.append(tg_post("sendDocument", data={"chat_id": cid}, files={"document": (fname, excel)}))
+            bad = next((r for r in resp if not r.ok), None)
+            if bad is None:
+                ok_ids.append(cid)
+            else:
+                failed.append(f"{cid}: {bad.text[:100]}")
+        except requests.RequestException as e:
+            failed.append(f"{cid}: خطا در اتصال ({e})")
+    if ok_ids and movement_ids:
+        with ENGINE.begin() as c:
+            c.execute(
+                text("UPDATE movements SET telegram_sent=TRUE WHERE id = ANY(:ids)"),
+                dict(ids=list(movement_ids)),
+            )
+    if ok_ids and not failed:
+        return True, f"گزارش به تلگرام ارسال شد ({len(ok_ids)} گیرنده)."
+    if ok_ids:
+        return True, (f"گزارش برای {len(ok_ids)} گیرنده ارسال شد؛ ناموفق: " + " | ".join(failed))
+    return False, "خطای تلگرام: " + " | ".join(failed)
 
 
 def retry_unsent():
