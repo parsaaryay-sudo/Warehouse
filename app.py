@@ -126,7 +126,8 @@ DDL = [
 
 
 @st.cache_resource
-def init_db():
+def init_db(url):
+    """url آرگومان است تا با عوض شدن دیتابیس، جدول‌ها در دیتابیس جدید هم ساخته شوند."""
     with ENGINE.begin() as c:
         for stmt in DDL:
             c.execute(text(stmt))
@@ -134,7 +135,7 @@ def init_db():
 
 
 try:
-    init_db()
+    init_db(DATABASE_URL)
 except OperationalError as _e:
     st.error("اتصال به دیتابیس برقرار نشد. آدرس DATABASE_URL و رمز دیتابیس را در Secrets بررسی کنید.")
     st.code(" ".join(str(_e.orig).split())[:400] if _e.orig else "خطای نامشخص")
